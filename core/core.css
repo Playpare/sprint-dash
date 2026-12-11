@@ -231,6 +231,8 @@ select{background:var(--sur);color:var(--text);border:0.5px solid var(--bor);bor
 .btn .icn{width:13px;height:13px}
 /* loading/error */
 .loading{display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:60vh;gap:16px}
+/* Live View hides the top bar + tabs: shift its loading bar down by their height (--lv-load-off, measured in core.js) so it lines up with the other pages. */
+#root.live-mode #mc > .loading{padding-top:var(--lv-load-off,129px);min-height:calc(60vh + var(--lv-load-off,129px))}
 @keyframes spin{to{transform:rotate(360deg)}}
 /* Inline spinner for the Sync Now button — animates the inline SVG icon */
 .icn.spinning{animation:spin .85s linear infinite;transform-origin:center}

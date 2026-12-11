@@ -335,6 +335,34 @@ function fetchData(attempt){
     });
 }
 
+// ── MMS Live View: kanban data ──
+// Read from the MMS Kanban Tracker sheet's web app (doGet in that sheet's Code.gs).
+// KANBAN_API = its /exec URL, set in index.html next to API. The sheet syncs with
+// Jira every 5 min; the Live View re-reads it every minute (live-view.js).
+function fetchKanbanData(){
+  if(typeof KANBAN_API==='undefined' || !KANBAN_API) return Promise.reject(new Error('KANBAN_API is not set in index.html'));
+  var url=KANBAN_API+(KANBAN_API.indexOf('?')<0?'?':'&')+'email='+encodeURIComponent(window._userEmail||'')+'&_cb='+Date.now();
+  return fetch(url,{method:'GET',redirect:'follow',cache:'no-cache'})
+    .then(function(r){ return r.text(); })
+    .then(function(t){
+      var j;
+      try { j=JSON.parse(t.trim()); }
+      catch(e){ throw new Error('Google returned a web page instead of data (check the kanban web app deployment)'); }
+      if(j.error) throw new Error(j.message||j.error);
+      return j;
+    });
+}
+
+// Draws the MMS Live View page again after its own loading bar (live-view.js doKanbanLive).
+function kbRestoreLive(){
+  if(window._sprintData){ render(window._sprintData); return; }
+  document.getElementById('mc').innerHTML = shell();
+  document.getElementById('root').classList.add('live-mode');
+  syncSbTabMode();
+  document.querySelectorAll('.page').forEach(function(el){ el.classList.toggle('active', el.id === 'page-live'); });
+  doLiveView(null);
+}
+
 /* ── RENDER ── */
 var currentPage = 'overview';
 var PAGES = {
@@ -638,6 +666,7 @@ function renderPage(page, d){
 function render(d){
   document.getElementById('mc').innerHTML = shell();
   window._sprintData = d;
+  measureLoaderOffset();                 // before live-mode hides the top bar
   document.getElementById('root').classList.toggle('live-mode', currentPage === 'live');
   syncSbTabMode();
   // Reset rendered-pages tracking — fresh data means everything needs re-render
@@ -1523,6 +1552,16 @@ function setDashboardLoadProgress(value, status){
 // kind 'sync' = Sync Now is pulling from Jira; if the bar is already on screen
 // (e.g. Sync Now → reload), it carries on from where it is instead of restarting.
 var _dashLoadKind='load';
+// Live View hides the top bar and tabs, so its loading bar sat higher than on the
+// other pages. CSS (core.css, #root.live-mode #mc > .loading) pushes it down by
+// --lv-load-off, the height of those bars, measured here whenever they are visible.
+function measureLoaderOffset(){
+  var root=document.getElementById('root'); if(!root || root.classList.contains('live-mode')) return;
+  var tb=document.querySelector('.main-topbar'), nt=document.getElementById('nvTabs');
+  var h=(tb?tb.offsetHeight:0)+(nt?nt.offsetHeight:0);
+  if(h>0) root.style.setProperty('--lv-load-off', h+'px');
+}
+window.addEventListener('resize', measureLoaderOffset);
 function startDashboardLoader(kind){
   kind=kind||'load';
   if(_dashLoadTimer && document.getElementById('dashLoadFill')){ _dashLoadKind=kind; return; }
@@ -1530,7 +1569,9 @@ function startDashboardLoader(kind){
   _dashLoadKind=kind;
   var countdown=document.getElementById('headerCountdown');
   if(countdown) countdown.style.visibility='hidden';
-  document.getElementById('mc').innerHTML=dashboardLoaderMarkup();
+  var mc=document.getElementById('mc');
+  mc.innerHTML=dashboardLoaderMarkup();
+  measureLoaderOffset();
   var now=function(){ return (window.performance&&performance.now) ? performance.now() : Date.now(); };
   var t0=now(), tKind=t0, lastKind=kind;
   _dashLoadValue=4;
@@ -1567,7 +1608,9 @@ function init(preserveSprint){
   var stale=function(){ return loadSeq!==_spaceLoadSeq || requestedSpace!==window._space; };
   TEAM_COLORS={};
   startDashboardLoader();
-  Promise.all([fetchData(), loadSpaceAssets(requestedSpace)])
+  // MMS Live View: its kanban data is fetched under the same loading bar, so the page opens complete.
+  var kbNeed=requestedSpace==='MMS' && currentPage==='live' && typeof kbSetData==='function';
+  Promise.all([fetchData(), loadSpaceAssets(requestedSpace), kbNeed?fetchKanbanData().then(kbSetData,kbSetError):null])
     .then(function(r){ return r[0]; })
     .then(function(json){
       // Ignore a response belonging to an older space selection. Without this,
@@ -1617,6 +1660,15 @@ function applyDashData(json, preserveSprint, loadSeq, requestedSpace){
       setDiscMode(false);
       var sps=validSprints(json);
       if(!sps.length){
+        // MMS Live View runs on kanban data, so it opens even when the space has no sprints.
+        if(window._space==='MMS' && currentPage==='live'){
+          finishDashboardLoader(function(){
+            if(loadSeq!==_spaceLoadSeq || requestedSpace!==window._space) return;
+            window._sprintData = null;
+            kbRestoreLive();
+          });
+          return;
+        }
         document.getElementById('mc').innerHTML='<div class="err">No sprint data found.<br>Run manualSync() in Apps Script first.</div>';
         return;
       }
