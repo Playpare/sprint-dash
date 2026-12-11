@@ -1,4 +1,5 @@
-/* Live View — sprint header + countdown, Total work / Work left / Time left /
+/* Live View — MMS: kanban slideshow (see "MMS kanban slideshow" below).
+   MSS3D: sprint header + countdown, Total work / Work left / Time left /
    Hours behind, Jira burndown (guideline · remaining · time spent · non-working
    days) with a "Day N · behind ideal" marker, and the status donut.
      Total work   = remaining estimate at sprint start (Jira burndown)
@@ -608,14 +609,280 @@ function doGlow2Live(d){
   if(!_g2ResizeBound){_g2ResizeBound=true;window.addEventListener('resize',function(){if(currentPage==='live'&&(window._space==='MMS'||window._space==='MSSD')&&_g2ChartArgs)requestAnimationFrame(function(){g2DrawChart(_g2ChartArgs[0]);});});}
 }
 
+/* MMS kanban slideshow -----------------------------------------------------------
+   MMS Live View = one slide per roadmap stage that has kanbans (Build 1 → Build 2 →
+   Feel 1 → Feel 2 → Feel 3 → Systems 1), 30 s each with a fade. Data: every kanban
+   tab of the MMS Kanban Tracker sheet (fetchKanbanData() in core.js). Same rules as
+   the sheet's own formulas:
+     open            = Status ≠ "Done"
+     % done          = logged h ÷ (logged h + open remaining h)
+     Delivery ETA    = per assignee Σ open remaining h ÷ 7 h/day (people in parallel),
+                       working days from today (= sheet ETA formula)
+     Build ETA       = latest kanban ETA (that kanban "sets the date")
+   Stage → kanbans → roadmap scope (feature filter as on the Builds tab) is set in
+   KB_SLIDES below; KB_STAGES is the bottom rail. target: 'YYYY-MM-DD' or ''.     */
+var KB_SLIDE_MS=30000, KB_FADE_MS=450, KB_HOURS_PER_DAY=7, KB_REFRESH_MS=60000;
+var KB_STAGES=['Build 1','Build 2','Feel 1','Feel 2','Feel 3','Feel 4','Feel 5','Feel 6','Puzzle','Systems 1','Systems 2','Systems 3','LiveOps'];
+var KB_SLIDES=[
+  {id:'Build 1',tag:'BUILD',kind:'Playtest build',target:'',
+   kanbans:['Stocking','Checkout Gameplay','Feedback System'],
+   scope:[['3Cs','Stocking','[3Cs]*'],['Checkout','Checkout Gameplay','*'],['Stocking, carts & baskets','Stocking','<>[3Cs]*'],
+          ['Basic SFX system','Feedback System','*'],['Build mode & store layout','','']]},
+  {id:'Build 2',tag:'BUILD',kind:'Playtest build',target:'',
+   kanbans:['Customer Buying Experience','Ordering & Logistics'],
+   scope:[['Customer behaviour','Customer Buying Experience','*'],['Ordering & logistics','Ordering & Logistics','*'],
+          ['Storage','',''],['Truck arrival & unloading','','']]},
+  {id:'Feel 1',tag:'FEEL STREAM',kind:'Feel stream',target:'',kanbans:['Service Stations'],
+   scope:[['Serve stations','Service Stations','*']]},
+  {id:'Feel 2',tag:'FEEL STREAM',kind:'Feel stream',target:'',kanbans:['Prep Stations'],
+   scope:[['Cake & jam prep stations','Prep Stations','*']]},
+  {id:'Feel 3',tag:'FEEL STREAM',kind:'Feel stream',target:'',kanbans:['Self-Serve Stations'],
+   scope:[['Self-serve stations','Self-Serve Stations','*'],['Renovation','',''],['Cleaning','','']]},
+  {id:'Systems 1',tag:'SYSTEMS STREAM',kind:'Systems stream',target:'',kanbans:['Saving System'],
+   scope:[['Save system','Saving System','*'],['Analytics','',''],['Shop level system','',''],['Shop upgrades','',''],['Basic economy','','']]}
+];
+var KB_ICON_PULSE='<svg viewBox="0 0 24 24"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>';
+var KB_ICON_ROUTE='<svg viewBox="0 0 24 24"><circle cx="6" cy="19" r="3"/><path d="M9 19h8.5a3.5 3.5 0 0 0 0-7h-11a3.5 3.5 0 0 1 0-7H15"/><circle cx="18" cy="5" r="3"/></svg>';
+var _kbData=null,_kbFetchedAt=0,_kbLoading=false,_kbTick=null,_kbRefresh=null,_kbErr='';
+window._kbState=window._kbState||{idx:0,start:0};
+
+// rows: [key, ticket, assignee, allocated dev, reporter, feature, type, status, original h, logged h, remaining h]
+function kbN(v){ var n=parseFloat(v); return isFinite(n)?n:0; }
+function kbHas(v){ return v!==null&&v!==undefined&&v!==''&&isFinite(parseFloat(v)); }
+function kbMatch(feature,pat){                      // Sheets COUNTIFS-style: '*', 'abc*', '<>abc*'
+  if(!pat||pat==='*') return true;
+  var neg=pat.indexOf('<>')===0, p=neg?pat.slice(2):pat, f=String(feature||''), ok;
+  ok=p.slice(-1)==='*'?f.indexOf(p.slice(0,-1))===0:f===p;
+  return neg?!ok:ok;
+}
+function kbWorkday(start,n){ var d=new Date(start.getFullYear(),start.getMonth(),start.getDate()); while(n>0){ d.setDate(d.getDate()+1); var w=d.getDay(); if(w!==0&&w!==6) n--; } return d; }
+function kbStats(rows,pat){
+  rows=(rows||[]).filter(function(r){ return kbMatch(r[5],pat); });
+  var s={rows:rows,subs:0,est:0,openSubs:0,missing:0,review:0,paused:0,logged:0,left:0,per:{},reviewers:{}};
+  rows.forEach(function(r){
+    var open=r[7]!=='Done', sub=r[6]==='Sub-task';
+    s.logged+=kbN(r[9]);
+    if(open){ s.left+=kbN(r[10]); if(kbN(r[10])>0) s.per[r[2]||'Unassigned']=(s.per[r[2]||'Unassigned']||0)+kbN(r[10]); }
+    if(!sub) return;
+    s.subs++; if(kbN(r[8])>0) s.est++;
+    if(!open) return;
+    s.openSubs++;
+    if(!kbHas(r[8])) s.missing++;
+    if(r[7]==='In Review'){ s.review++; if(r[4]) s.reviewers[r[4]]=(s.reviewers[r[4]]||0)+1; }
+    if(r[7]==='Paused') s.paused++;
+  });
+  var max=0; Object.keys(s.per).forEach(function(k){ max=Math.max(max,s.per[k]); });
+  if(max>0){ var t=lvToday(); t.setDate(t.getDate()-1); s.eta=kbWorkday(t,Math.ceil(max/KB_HOURS_PER_DAY)); } else s.eta=null;
+  s.pct=(s.logged+s.left)>0?Math.round(s.logged/(s.logged+s.left)*100):null;
+  // none = no sub-tasks · noest = nothing estimated · date = ETA · done = delivered · noinfo = estimates missing
+  s.state=!rows.length?'empty':(!s.subs?'none':(!s.est?'noest':(s.eta?'date':(s.missing?'noinfo':'done'))));
+  return s;
+}
+var KB_DAYS=['Sun','Mon','Tue','Wed','Thu','Fri','Sat'], KB_MONTHS=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+function kbDay(d){ return KB_DAYS[d.getDay()]+' '+d.getDate()+' '+KB_MONTHS[d.getMonth()]; }
+function kbDelta(d){
+  var v=Math.round((d-lvToday())/864e5);
+  return '<span class="kb-delta'+(v<0?' kb-late':'')+'">('+(v>0?'-'+v:(v<0?'+'+(-v):'0'))+'d)</span>';
+}
+function kbDateHtml(d){ return kbDay(d)+' '+kbDelta(d); }
+function kbHrs(v){ return (Math.round(v*10)/10)+' h'; }
+function kbFirst(n){ return String(n||'').trim().split(/\s+/)[0]; }
+function kbTopNames(map,n){ return Object.keys(map).sort(function(a,b){ return map[b]-map[a]; }).slice(0,n).map(kbFirst); }
+function kbPlural(n,w){ return n+' '+w+(n===1?'':'s'); }
+
+// One slide's numbers.
+function kbBuild(slide){
+  var byName={}; ((_kbData&&_kbData.kanbans)||[]).forEach(function(k){ byName[k.name]=k; });
+  var ks=slide.kanbans.map(function(n){ var s=kbStats(byName[n]?byName[n].rows:[],'*'); s.name=n; return s; });
+  var b={ks:ks,logged:0,left:0,review:0,openSubs:0,reviewers:{},eta:null,setter:null};
+  ks.forEach(function(s){
+    b.logged+=s.logged; b.left+=s.left; b.review+=s.review; b.openSubs+=s.openSubs;
+    Object.keys(s.reviewers).forEach(function(k){ b.reviewers[k]=(b.reviewers[k]||0)+s.reviewers[k]; });
+    if(s.eta&&(!b.eta||s.eta>b.eta)){ b.eta=s.eta; b.setter=s; }
+  });
+  b.pct=(b.logged+b.left)>0?Math.round(b.logged/(b.logged+b.left)*100):null;
+  b.done=!b.eta&&ks.length&&ks.every(function(s){ return s.state==='done'; });
+  b.scope=slide.scope.map(function(sc){
+    var k=sc[1]&&byName[sc[1]], s=k?kbStats(k.rows,sc[2]):null;
+    if(!s||!s.rows.length) return {n:sc[0],dot:'kb-red',r:'<span class="kb-red">No tickets</span>'};
+    if(s.eta) return {n:sc[0],dot:'',r:kbDateHtml(s.eta)};
+    if(s.state==='done') return {n:sc[0],dot:'kb-pink',r:'<span class="kb-pink">Delivered</span>'};
+    return {n:sc[0],dot:'kb-red',r:'<span class="kb-red">No estimates</span>'};
+  });
+  return b;
+}
+
+// Kanban card in "Kanbans in …".
+function kbCardHtml(s,hot,multi){
+  var noPct=s.pct===null||s.state==='empty'||s.state==='none'||s.state==='noest';
+  var d, dc='';
+  if(s.state==='date') d=kbDateHtml(s.eta);
+  else if(s.state==='done'){ d='Delivered'; dc=' kb-pink'; }
+  else { d='No info'; dc=' kb-red'; }
+  var sub, sc='';
+  var people=Object.keys(s.per);
+  if(s.state==='empty'||s.state==='none') sub='No sub-tasks yet';
+  else if(s.state==='noest') sub='Needs breakdown';
+  else if(multi&&s.review){ sub=s.review+' in review'; sc=hot?'':' kb-yel'; }
+  else if(s.state==='done') sub=s.review?s.review+' in review':'All sub-tasks done';
+  else if(s.missing) sub=s.missing+' without estimate';
+  else if(s.paused) sub=s.paused+' paused';
+  else if(people.length===1) sub=kbFirst(people[0])+' · '+kbHrs(s.left);
+  else sub=kbPlural(s.openSubs,'open sub-task');
+  if(s.state==='done'&&s.review&&!hot) sc=' kb-yel';
+  var w=noPct?0:Math.max(0,Math.min(100,s.pct));
+  return '<div class="kb-k'+(hot?' kb-hot':'')+'">'
+    +'<div class="kb-t'+(hot?'':' kb-one')+'">'+escHtml(s.name)+'</div>'
+    +(hot?'<div class="kb-sd">SETS THE DATE</div>':'')
+    +'<div class="kb-p">'+(noPct?'–':s.pct+'%')+'</div>'
+    +'<div class="kb-b"><i style="width:'+w+'%"></i></div>'
+    +'<div class="kb-d'+dc+'">'+d+'</div>'
+    +'<div class="kb-s'+sc+'">'+escHtml(sub)+'</div></div>';
+}
+
+function kbRenderSlide(){
+  var st=window._kbState, slide=KB_SLIDES[st.idx]||KB_SLIDES[0], $=function(id){ return document.getElementById(id); };
+  if(!$('kbApp')||!$('kbStage')) return;
+  var n=KB_SLIDES.length, pos=st.idx+1;
+  $('kbTabs').innerHTML=KB_SLIDES.map(function(s,i){ return '<span class="'+(i===st.idx?'kb-on':'')+'" onclick="kbGo('+i+')">'+escHtml(s.id)+'</span>'; }).join('');
+  var has={}; KB_SLIDES.forEach(function(s,i){ has[s.id]=i; });
+  var next=KB_SLIDES[(st.idx+1)%n];
+  $('kbRail').innerHTML='<div class="kb-ic">'+KB_ICON_ROUTE+'</div><div class="kb-st">'
+    +KB_STAGES.map(function(s){ var i=has[s]; return '<span class="'+(i!=null?'kb-has':'')+(s===slide.id?' kb-act':'')+'"'+(i!=null?' onclick="kbGo('+i+')"':'')+'><b>'+escHtml(s)+'</b></span>'; }).join('')
+    +'</div><div class="kb-nx">Next · <b>'+escHtml(next.id)+'</b></div><div class="kb-tb"><i id="kbTimer"></i></div>';
+  kbAnimTimer();
+  kbHeader();
+  if(!_kbData){
+    $('kbStage').innerHTML='<div class="kb-msg">'+escHtml(_kbErr||'Loading kanban data…')+'</div>';
+    return;
+  }
+  if(!$('kbKanbans')) $('kbStage').innerHTML='<section class="kb-card kb-main" id="kbMain"></section><section class="kb-card kb-kanbans" id="kbKanbans"></section><div class="kb-join"></div><section class="kb-card kb-scope" id="kbScope"></section><section class="kb-card kb-review" id="kbReview"></section>';
+  var b=kbBuild(slide);
+  // Left: the stage
+  var eta, etaCls='';
+  if(b.eta) eta=kbDateHtml(b.eta);
+  else if(b.done){ eta='Delivered'; etaCls=' kb-pink'; }
+  else { eta='No info'; etaCls=' kb-red'; }
+  var tgt=slide.target?pd(slide.target):null;
+  $('kbMain').innerHTML='<div class="kb-badge"><span class="kb-ic">'+KB_ICON_PULSE+'</span><b>'+escHtml(slide.tag)+' · '+pos+' OF '+n+'</b></div>'
+    +'<div class="kb-kind">'+escHtml(slide.kind)+'</div>'
+    +'<div class="kb-title">'+escHtml(slide.id)+'</div>'
+    +(b.pct===null?'<div class="kb-dash"></div>':'<div class="kb-big">'+b.pct+'%</div>')
+    +'<div class="kb-bar"><i style="width:'+(b.pct||0)+'%"></i></div>'
+    +'<div class="kb-box kb-eta"><div class="kb-l">Delivery ETA</div><div class="kb-v'+etaCls+'">'+eta+'</div></div>'
+    +'<div class="kb-box kb-left"><div class="kb-l">Work left</div><div class="kb-v">'+(b.pct===null?'–':kbHrs(b.left))+'</div></div>'
+    +'<div class="kb-box kb-target"><div class="kb-l">Target date</div><div class="kb-v'+(tgt?'':' kb-red')+'">'+(tgt?kbDay(tgt):'Not set')+'</div></div>';
+  // Right top: kanbans (the one that sets the date first)
+  var ks=b.ks.slice(); if(b.setter){ ks.splice(ks.indexOf(b.setter),1); ks.unshift(b.setter); }
+  $('kbKanbans').innerHTML='<div class="kb-hd">Kanbans in '+escHtml(slide.id)+'</div><div class="kb-hd-r">'+kbPlural(ks.length,'kanban')+'</div>'
+    +'<div class="kb-row">'+ks.map(function(s){ return kbCardHtml(s,s===b.setter,ks.length>1); }).join('')+'</div>';
+  // Roadmap scope
+  $('kbScope').innerHTML='<div class="kb-hd">Roadmap scope</div><ul>'+b.scope.map(function(r){
+    return '<li><span class="kb-dot'+(r.dot?' '+r.dot:'')+'"></span><span class="kb-n">'+escHtml(r.n)+'</span><span class="kb-r">'+r.r+'</span></li>'; }).join('')+'</ul>';
+  // Waiting in review
+  var who=kbTopNames(b.reviewers,2);
+  $('kbReview').innerHTML='<div class="kb-hd">Waiting in review</div><div class="kb-num'+(b.review?'':' kb-zero')+'">'+b.review+'</div>'
+    +'<div class="kb-f1">'+(b.review?'<b class="kb-who">'+escHtml(who.join(' / ')||'Reviewers')+'</b> to approve':'Nothing waiting')+'</div>'
+    +'<div class="kb-f2">of '+kbPlural(b.openSubs,'open sub-task')+'</div>';
+}
+
+function kbHeader(){
+  var t=lvToday(), el=document.getElementById('kbDate'); if(el) el.textContent=kbDay(t);
+  var sy=document.getElementById('kbSynced'), m=String((_kbData&&_kbData.lastSync)||'').match(/(\d{1,2}):(\d{2})/);
+  if(sy) sy.textContent='Synced '+(m?((+m[1])%12||12)+':'+m[2]+' '+(+m[1]<12?'AM':'PM'):'—');
+}
+
+// "Next" bar: one smooth CSS transition from where the slide is now to the end of its 30 s.
+function kbAnimTimer(){
+  var el=document.getElementById('kbTimer'), st=window._kbState; if(!el) return;
+  var f=Math.max(0,Math.min(1,(nowMs()-st.start)/KB_SLIDE_MS));
+  el.style.transition='none'; el.style.width=(f*100)+'%';
+  void el.offsetWidth;
+  el.style.transition='width '+Math.round((1-f)*KB_SLIDE_MS)+'ms linear'; el.style.width='100%';
+}
+// Slide timer: 30 s per slide, progress bar under "Next · …", fade between slides.
+function kbStartTimer(){
+  if(_kbTick) return;
+  _kbTick=setInterval(function(){
+    var app=document.getElementById('kbApp');
+    if(!app||!document.body.contains(app)||currentPage!=='live'||window._space!=='MMS'){ clearInterval(_kbTick); _kbTick=null; return; }
+    var st=window._kbState, f=(nowMs()-st.start)/KB_SLIDE_MS;
+    var day=kbDay(lvToday()), dEl=document.getElementById('kbDate'); if(dEl&&dEl.textContent!==day) kbHeader();
+    if(f>=1&&!st.busy) kbGo((st.idx+1)%KB_SLIDES.length);
+  },200);
+}
+function kbGo(i){
+  var st=window._kbState, stage=document.getElementById('kbStage');
+  if(st.busy) return;
+  st.busy=true; st.start=nowMs();
+  if(stage) stage.classList.add('kb-out');
+  setTimeout(function(){
+    st.idx=i; st.start=nowMs(); kbRenderSlide();
+    var s2=document.getElementById('kbStage'); if(s2){ void s2.offsetWidth; s2.classList.remove('kb-out'); }
+    st.busy=false;
+  },KB_FADE_MS);
+}
+
+// Kanban data: loaded once (under the dashboard loading bar), then re-read every minute
+// in the background (the sheet syncs every 5 min).
+function kbSetData(j){ _kbErr=''; _kbData=j; _kbFetchedAt=nowMs(); }
+function kbSetError(e){ _kbErr='Kanban data could not be loaded: '+(e&&e.message||e); console.warn('[kanban]',e); }
+function kbLoad(){
+  if(_kbLoading) return;
+  _kbLoading=true;
+  fetchKanbanData().then(function(j){
+    _kbErr=''; var changed=!_kbData||String(j.lastSync)!==String(_kbData.lastSync);
+    _kbData=j; _kbFetchedAt=nowMs();
+    if(changed&&currentPage==='live'&&window._space==='MMS'&&!window._kbState.busy) kbRenderSlide();
+  }).catch(function(e){
+    _kbErr='Kanban data could not be loaded: '+(e&&e.message||e);
+    console.warn('[kanban]',e);
+    if(!_kbData&&currentPage==='live'&&window._space==='MMS') kbRenderSlide();
+  }).then(function(){ _kbLoading=false; });
+}
+
+// TV mode on any screen; the fluid (?tv=0) view scales the same 1920×1080 board to the page width.
+function kbFitFluid(){
+  var app=document.getElementById('g2App'), kb=document.getElementById('kbApp'); if(!app||!kb) return;
+  if(app.classList.contains('g2-fixed-tv')){ kb.style.transform=''; app.style.height=G2_TV_DISPLAY.height+'px'; return; }
+  var s=Math.min(1,(app.clientWidth||1920)/1920); kb.style.transform='scale('+s+')'; app.style.height=Math.round(1080*s)+'px';
+}
+
+function doKanbanLive(){
+  // No data yet (opened from another MMS page): show the normal loading bar until it arrives.
+  if(!_kbData && !_kbErr && typeof startDashboardLoader==='function' && typeof kbRestoreLive==='function'){
+    var space=window._space;
+    startDashboardLoader();
+    fetchKanbanData().then(kbSetData,kbSetError).then(function(){
+      if(currentPage!=='live' || window._space!==space) return;
+      finishDashboardLoader(kbRestoreLive);
+    });
+    return;
+  }
+  g2SetupDisplay();
+  kbFitFluid();
+  if(!window._kbFitBound){ window._kbFitBound=true; window.addEventListener('resize',kbFitFluid); }
+  var st=window._kbState;
+  if(!st.start) st.start=nowMs();
+  if(st.idx>=KB_SLIDES.length) st.idx=0;
+  st.busy=false;
+  kbRenderSlide();
+  if(!_kbData||nowMs()-_kbFetchedAt>KB_REFRESH_MS) kbLoad();
+  if(!_kbRefresh) _kbRefresh=setInterval(function(){ if(currentPage==='live'&&window._space==='MMS'&&!document.hidden) kbLoad(); },KB_REFRESH_MS);
+  kbStartTimer();
+}
+
 function doLiveView(d){
   lvWhenFontReady(d);
   var page=document.getElementById('page-live');
   if(!page) return;
   page.classList.toggle('mss3d-live',window._space==='MSSD');
   var useGlow2=window._space==='MMS'||window._space==='MSSD';
+  var kanban=window._space==='MMS';                       // MMS: kanban slideshow
   page.classList.toggle('glow2-live',useGlow2);
-  var rootEl=document.getElementById('root');if(rootEl){rootEl.classList.toggle('glow2-mode',useGlow2);if(!useGlow2)rootEl.classList.remove('g2-fixed-tv-mode');}
+  page.classList.toggle('kanban-live',kanban);
+  var rootEl=document.getElementById('root');if(rootEl){rootEl.classList.toggle('glow2-mode',useGlow2);rootEl.classList.toggle('kb-mode',kanban);if(!useGlow2)rootEl.classList.remove('g2-fixed-tv-mode');}
+  if(kanban){doKanbanLive();return;}
   if(useGlow2){doGlow2Live(d);return;}
   var sp=d.spInfo||{}, dayNo=lvDayNo(d);
   lvSyncTime();
